@@ -34,3 +34,7 @@ extensions/
 
 # Per-install device identity
 .operator-id
+
+data/
+firefox/
+playwright/
