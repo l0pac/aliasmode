@@ -11,8 +11,16 @@ permissions:
 
 jobs:
   checkers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: b
+            targets: firefox-app-windows-s1,firefox-app-windows-s2,firefox-app-macos-s1
+          - part: c
+            targets: chromium-app-macos-s1,chromium-plain-windows-s1,chromium-app-windows-s2
     runs-on: windows-latest
-    timeout-minutes: 150
+    timeout-minutes: 200
     env:
       GATES_LAB_KEY: ${{ secrets.GATES_LAB_KEY }}
       FIREFOX_VERSION: 159.0.1
@@ -45,11 +53,11 @@ jobs:
           if ([System.TimeZoneInfo]::TryConvertIanaIdToWindowsId($tz, [ref]$id)) { Set-TimeZone -Id $id } else { "no Windows zone for the address's zone" }
       - name: Checkers
         shell: bash
-        timeout-minutes: 120
+        timeout-minutes: 170
         run: |
           out="results/checkers-windows"; mkdir -p "$out"
           set +e
-          bun scripts/gates/checkers.mjs released windows --out "$out" >"$out/log.txt" 2>&1
+          bun scripts/gates/checkers.mjs released windows --targets "${{ matrix.targets }}" --out "$out" >"$out/log.txt" 2>&1
           code=$?
           tail -n 1 "$out/log.txt" | sed 's#: .*#: done#'
           exit $code
@@ -60,6 +68,6 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: checkers-windows
+          name: checkers-windows-${{ matrix.part }}
           path: checkers-windows.enc
           if-no-files-found: warn
