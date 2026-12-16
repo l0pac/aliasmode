@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { createReadStream, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, createReadStream, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { rename, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
@@ -99,6 +99,7 @@ async function readConfig() {
     || typeof input.userDataDir !== "string" || !input.userDataDir
     || !validConfig(input.config)
     || (input.prefs !== undefined && !validConfig(input.prefs))
+    || (input.fontconfigFile !== undefined && (typeof input.fontconfigFile !== "string" || !input.fontconfigFile))
     || !input.owner || !isLoopbackEndpoint(input.owner.endpoint)
     || typeof input.owner.token !== "string" || !input.owner.token
     || typeof input.owner.generation !== "string" || !input.owner.generation
@@ -193,6 +194,13 @@ export function firefoxLaunchOptions(input) {
         "media.peerconnection.ice.proxy_only": true,
         "media.peerconnection.ice.default_address_only": true,
         "media.peerconnection.ice.no_host": true,
+        // A plain http:// page made Firefox ask this computer's DNS for the site's HTTPS record before
+        // the page's proxy was known (HTTPS-First's background check). Behind a proxy Firefox uses no
+        // such record, so it asks for none.
+        "network.dns.native_https_query": false,
+        // When the proxy fails, Firefox's own update, Widevine and OpenH264 requests fail too, instead
+        // of going around it. Only Firefox's own requests can go around a proxy; a page's never do.
+        "network.proxy.failover_direct": false,
         ...NETWORK_DETAIL_OFF,
         ...graphics,
       },
@@ -287,13 +295,36 @@ export function trackFirefoxPages(context) {
   return () => crashed || context.pages().length > 0;
 }
 
+/**
+ * On Windows a running Firefox holds parent.lock open. A second Firefox on the same profile then
+ * waits for the first without any error until the launch limit (180 s), which the app reports as
+ * "cdp_readiness". An instance that is still closing frees the lock in seconds: wait for that, and
+ * fail at once when it stays held.
+ */
+export async function waitForProfileUnlocked(directory, { platform = process.platform, timeoutMs = 20_000, intervalMs = 250 } = {}) {
+  if (platform !== "win32") return;
+  const path = join(directory, "parent.lock");
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try { closeSync(openSync(path, "r+")); return; }
+    catch (error) {
+      if (error?.code !== "EBUSY" && error?.code !== "EPERM" && error?.code !== "EACCES") return;
+      if (Date.now() >= deadline) throw typed("operation_failed");
+      await new Promise((done) => setTimeout(done, intervalMs));
+    }
+  }
+}
+
 async function launchOwner(input) {
   if (await sha256File(input.executablePath) !== input.executableSha256) throw typed("operation_failed");
   camouEnvironment(input.config, input.prefs);
+  // Firefox reads its font settings through fontconfig, from this file in every process.
+  if (input.fontconfigFile) process.env.FONTCONFIG_FILE = input.fontconfigFile;
   process.env.ALIASMODE_FIREFOX_SESSION_GENERATION = input.sessionGeneration ?? input.owner.generation;
   let runtime;
   try { runtime = await import(pathToFileURL(join(ROOT, "node_modules", "playwright-core", "index.mjs")).href); } catch { throw typed("runtime_unavailable"); }
   if (!runtime.firefox) throw typed("runtime_unavailable");
+  await waitForProfileUnlocked(input.userDataDir);
   try {
     return await runtime.firefox.launchPersistentContext(input.userDataDir, firefoxLaunchOptions(input));
   } catch {

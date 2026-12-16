@@ -55,11 +55,11 @@ import type { FingerprintSample } from "./diagnose.ts";
 import { claimedScreenArea, watchWindowFit } from "./window-fit.ts";
 import { applySessionToEndpoint, bundleTabUrls, canonicalUserPageUrl, parseCapturedSessionBundle, readSessionInSubprocess, sessionCaptureSeed, SessionRestoreError, telegramHomeClient } from "./session.ts";
 import { resolvePlaywrightRuntime, runPlaywrightWorker } from "./playwright-runtime.ts";
-import { callFirefoxOwner, closeFirefoxOwner, firefoxEndpoint, FirefoxOwnerError, forgetFirefoxOwner, reserveFirefoxOwner, startFirefoxOwner, type FirefoxOwner } from "./firefox-runtime.ts";
+import { callFirefoxOwner, closeFirefoxOwner, firefoxEndpoint, FirefoxOwnerError, forgetFirefoxOwner, reserveFirefoxOwner, startFirefoxOwner, firefoxOwnerExitLine, type FirefoxOwner } from "./firefox-runtime.ts";
 import { matchFirefoxProcesses } from "./firefox-lifecycle.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
-  completeProfileFingerprint, FIREFOX_RUNTIME_VERSION, firefoxLaunchConfig, firefoxPersonaOs, firefoxStartupPrefs, intelMacGraphicsVendor,
+  completeProfileFingerprint, FIREFOX_RUNTIME_VERSION, firefoxLaunchConfig, firefoxPersonaOs, hostPersonaOs, firefoxStartupPrefs, intelMacGraphicsVendor,
   type MacGraphicsVendor, syncFirefoxTimezone, SITE_CACHE_CAP_BYTES,
 } from "./firefox-config.ts";
 import {
@@ -67,6 +67,8 @@ import {
   type FirefoxFontPack,
 } from "./firefox-fonts.ts";
 import { renameWhenUnlocked, sha256FileCached, windowsSystemTool } from "./browser-install.ts";
+import { chromiumTextBucketArgs, firefoxTextBucketPrefs, textBucket, writeTextBucketFontconfig } from "./real-variation.ts";
+import type { EngineKind } from "./software-host.ts";
 import {
   ALIASMODE_CHROMIUM_EXECUTABLE_SHA256,
   ALIASMODE_CHROMIUM_HOST_SCALE,
@@ -526,6 +528,8 @@ export interface LauncherOptions {
   ensureDownloadedCloakBrowser?: (root: string) => Promise<string>;
   /** True when Linux blocks the user namespace of Chrome's sandbox (see linuxChromiumSandboxBlocked). */
   chromiumSandboxBlocked?: () => boolean;
+  /** Whether the engine draws in software on this computer (software-host.ts softwareRendering). Unknown by default. */
+  softwareRendering?: (kind: EngineKind, executable: string, hostOs: string) => Promise<boolean | undefined>;
   /** The GPU vendor of this Intel Mac. Read once from system_profiler by default. */
   macGraphicsVendor?: () => Promise<MacGraphicsVendor | undefined>;
   /** Installs a Firefox font pack under the runtimes root. Returns the folder of its fonts. */
@@ -914,6 +918,7 @@ export class Launcher {
   private runtimePrefetches = new Set<string>();
   private runtimesPruned = false;
   private chromiumSandboxBlockedFn: () => boolean;
+  private softwareRenderingFn: (kind: EngineKind, executable: string, hostOs: string) => Promise<boolean | undefined>;
   private macGraphicsVendorFn: () => Promise<MacGraphicsVendor | undefined>;
   private ensureFirefoxFontPackFn: (root: string, pack: FirefoxFontPack) => Promise<string>;
   /** Packs whose background download failed in this run; a launch still retries them. */
@@ -1040,6 +1045,7 @@ export class Launcher {
     this.ensureDownloadedCloakBrowserFn = opts.ensureDownloadedCloakBrowser
       ?? ((root) => ensureCloakBrowser(root, this.hostPlatform, this.hostArch));
     this.chromiumSandboxBlockedFn = opts.chromiumSandboxBlocked ?? (() => false);
+    this.softwareRenderingFn = opts.softwareRendering ?? (async () => undefined);
     let macGraphicsVendor: Promise<MacGraphicsVendor | undefined> | undefined;
     this.macGraphicsVendorFn = opts.macGraphicsVendor ?? (() => macGraphicsVendor ??= readMacGraphicsVendor());
     this.ensureFirefoxFontPackFn = opts.ensureFirefoxFontPack ?? ((root, pack) => ensureFirefoxFontPack(root, pack));
@@ -1141,6 +1147,25 @@ export class Launcher {
     const persona = profile.platformOs || platformFromUA(profile.ua);
     return this.hostPlatform === "linux" && supportsChromium155Host(this.hostPlatform, this.hostArch) && profile.chromiumRuntime
       && persona === "windows" ? FIREFOX_FONT_PACKS.windows : undefined;
+  }
+
+  /**
+   * Whether this launch runs on a computer that draws in software, for a persona of this computer's
+   * Windows or Linux: it then shows the true software renderer and the profile's text bucket, with no
+   * noise (software-host.ts, real-variation.ts). Another OS's persona keeps its identity.
+   */
+  private async softwareHost(profile: Profile, kind: EngineKind, executable: string): Promise<boolean> {
+    const hostOs = hostPersonaOs(this.hostPlatform);
+    if (hostOs === "macos") return false;
+    const persona = kind === "firefox" ? firefoxPersonaOs(profile) : profile.chromiumRuntime && (profile.platformOs || platformFromUA(profile.ua));
+    if (persona !== hostOs) return false;
+    return await this.softwareRenderingFn(kind, executable, hostOs) === true;
+  }
+
+  /** The FONTCONFIG_FILE of a Linux profile's text bucket on a computer that draws in software. */
+  private textBucketFontconfig(profile: Profile): string | undefined {
+    return writeTextBucketFontconfig(join(this.chromiumRuntimeRoot, "text-buckets"), textBucket(profile.fingerprintSeed, "linux"),
+      process.env.FONTCONFIG_FILE || undefined);
   }
 
   /** Install the profile's font pack, waiting for the download when no prefetch did it. */
@@ -1486,6 +1511,7 @@ export class Launcher {
     webRtcIp?: string,
     keepAlive = false,
     geolocation?: ProfileGeolocation,
+    softwareHost = false,
   ): string[] {
     const { chromeArgs } = splitLaunchUrls(launchArgs);
     const forwardedArgs = validateForwardedLaunchArgs(chromeArgs);
@@ -1523,7 +1549,9 @@ export class Launcher {
       // and across thousands of Cloud profiles that reached 166 GB on one operator's
       // machine. Cookies/site data are separate stores; this only trims asset caching.
       `--disk-cache-size=${20 * 1024 * 1024}`,
-      ...deriveFingerprintFlags(screen),
+      ...deriveFingerprintFlags(screen, undefined, softwareHost),
+      // On a computer that draws in software, the profile's Windows text bucket (real-variation.ts).
+      ...(softwareHost && this.hostPlatform === "win32" ? chromiumTextBucketArgs(textBucket(profile.fingerprintSeed, "windows")) : []),
       // Only profiles made with the engine's second media device table; the rest keep their devices.
       ...chromiumMediaArgs(profile, this.hostPlatform),
     ];
@@ -1542,6 +1570,11 @@ export class Launcher {
     // sessions. Chromium 155 then shows no card at all. With the blocklist ignored, it shows the
     // card that the profile seed selects, with WebGL 2 and WebGPU to match.
     if (this.hostPlatform === "win32" && profile.chromiumRuntime) args.push("--ignore-gpu-blocklist");
+    // On the Basic Render Driver stock Chrome has WebGL but draws 2D canvas on the CPU; without the
+    // blocklist the engine would draw it on the GPU, with other pixels (measured 2026-12-11).
+    if (this.hostPlatform === "win32" && profile.chromiumRuntime && softwareHost) {
+      args.push("--disable-accelerated-2d-canvas", "--disable-gpu-rasterization");
+    }
     // Chromium 155 draws pages at this scale. Without it, Windows stretches pages drawn at 100%
     // on a 125% or 150% display and they look blurry. A build without the host-scale patch
     // still draws at the profile's 100%, so it gets 1.
@@ -1622,6 +1655,9 @@ export class Launcher {
     const disableFeatures = "--disable-features=";
     if (profile.chromiumRuntime) {
       const features = ["DeviceBoundSessions", "EnableBoundSessionCredentials"];
+      // Stock Chrome on a Linux computer that draws in software has no WebGL: it no longer falls back
+      // to SwiftShader for pages. The engine keeps that fallback unless this feature is off.
+      if (softwareHost && this.hostPlatform === "linux") features.push("AllowSwiftShaderFallback");
       for (const arg of forwardedArgs) if (arg.startsWith(disableFeatures)) features.push(arg.slice(disableFeatures.length));
       args.push(`${disableFeatures}${features.join(",")}`);
       // A Google web login also signs Chromium 155 itself in (Dice). The build has no OAuth client,
@@ -2182,7 +2218,7 @@ export class Launcher {
     const geolocation = profile.chromiumRuntime && chromiumHasExitSwitches(this.hostPlatform) ? this.exitGeolocation(profile, exit) : undefined;
     // Without the fonts of its OS, the browser shows this computer's fonts in place of them.
     const fontPack = this.fontPack(profile);
-    const fontconfigFile = fontPack
+    let fontconfigFile = fontPack
       ? chromiumFontconfigFile(await this.installFontPack(fontPack), process.env.FONTCONFIG_FILE || undefined)
       : undefined;
 
@@ -2196,6 +2232,8 @@ export class Launcher {
       throw new BrowserLaunchError("binary_verification");
     }
     const launchBinaryPath = verifiedBinary.path;
+    const softwareHost = await this.softwareHost(profile, "chromium", launchBinaryPath);
+    if (softwareHost && this.hostPlatform === "linux") fontconfigFile = this.textBucketFontconfig(profile);
 
     const userDataDir = this.userDataDir(profileId);
     const existingUserDataDir = existsSync(userDataDir);
@@ -2303,6 +2341,7 @@ export class Launcher {
       }
       const args = this.buildArgs(
         profile, port, userDataDir, chromeArgs, relayPort, headless, restoreLastSession, webRtcIp, opts.keepAliveWithoutWindows, geolocation,
+        softwareHost,
       );
       this.log(`launching ${profileId} on port ${port} (seed ${profile.fingerprintSeed})`);
       launchStartedAt = Date.now();
@@ -2685,6 +2724,7 @@ export class Launcher {
     let binary: { path: string; sha256: string };
     try { binary = await this.verifyConfiguredBinary(true, "firefox"); }
     catch { throw new BrowserLaunchError("binary_verification"); }
+    const softwareHost = await this.softwareHost(profile, "firefox", binary.path);
     await this.cacheClears.get(profileId);
     // A profile of another OS never opens without that OS's fonts: it would show this
     // computer's font list. The first open waits for the download when no prefetch did it.
@@ -2756,15 +2796,21 @@ export class Launcher {
         ? { server: `http://127.0.0.1:${launch.relayPort}` }
         : profile.proxy ? { server: `${profile.proxy.type}://${profile.proxy.host}:${profile.proxy.port}` } : undefined;
       // The engine shows the label in the native window title and adds the " — " separator itself,
-      // so no page script edits document.title.
-      const windowLabel = buildWindowLabel(profile.name, profileDisplayNo(profile.customNo, this.store.getSerial(profileId))).replace(/ \u2014 $/, "");
+      // so no page script edits document.title. It draws the badge, the profile number, on the
+      // window's icon, as AliasMode Chromium does with --aliasmode-window-badge.
+      const displayNo = profileDisplayNo(profile.customNo, this.store.getSerial(profileId));
+      const windowLabel = { text: buildWindowLabel(profile.name, displayNo).replace(/ \u2014 $/, ""), badge: displayNo ?? undefined };
       const running = await this.firefoxRuntime.start({
         profileId, executablePath: binary.path, executableSha256: binary.sha256,
         userDataDir, proxy, headless,
-        config: firefoxLaunchConfig(profile, windowLabel, fontsDir, webRtcIp, intelMac, hostAvail, undefined, this.exitGeolocation(profile, exit)),
+        config: firefoxLaunchConfig(profile, windowLabel, fontsDir, webRtcIp, intelMac, hostAvail, undefined, this.exitGeolocation(profile, exit),
+          this.closedLoopbackPorts(launch.relayPort), hostPersonaOs(this.hostPlatform), softwareHost),
+        // On a computer that draws in software, the profile's text bucket (real-variation.ts).
+        ...(softwareHost && this.hostPlatform === "linux" ? { fontconfigFile: this.textBucketFontconfig(profile) } : {}),
         prefs: {
           ...firefoxStartupPrefs(profile, this.hostPlatform, this.hostArch),
           ...(fontsDir ? firefoxFontPackPrefs(fontsDir, this.hostPlatform) : {}),
+          ...(softwareHost && this.hostPlatform === "win32" ? firefoxTextBucketPrefs(textBucket(profile.fingerprintSeed, "windows")) : {}),
           // Firefox outlives its last window on macOS anyway; elsewhere the engine keeps running for this pref.
           ...(opts.keepAliveWithoutWindows && this.hostPlatform !== "darwin" ? { "aliasmode.keepAliveWithoutWindows": true } : {}),
         },
@@ -2776,6 +2822,7 @@ export class Launcher {
           launch.firefoxOwner = { ...owner, ...spawned };
           this.store.recordLaunch(launch);
         },
+        onExit: (info) => this.log(`${profileId}: ${firefoxOwnerExitLine(info)}`),
         onReady: (ready) => {
           launch.firefoxOwner = ready;
           launch.pid = ready.browserPid;
@@ -3559,8 +3606,6 @@ export class Launcher {
    */
   private watchLastWindow(profileId: string, opts: LaunchStartOptions, headless: boolean): void {
     if (this.hostPlatform !== "darwin" || headless || opts.keepAliveWithoutWindows || opts.restoreLocalSession === false) return;
-    // Firefox on macOS keeps listing its page after the window closes, so a closed window cannot be seen.
-    if (this.store.getProfile(profileId)?.engine === "firefox") return;
     const launch = this.store.getLaunch(profileId);
     if (!launch) return;
     const generation = { debugPort: launch.debugPort, startedAt: launch.startedAt };
@@ -4314,7 +4359,8 @@ export class Launcher {
   private async shareComponents(profileId: string, componentsDir: string): Promise<void> {
     if (!this.store.getProfile(profileId) || this.store.getLaunch(profileId)) return;
     const base = this.containedUserDataDir(profileId, "share Chromium components");
-    if (!base) return;
+    // A Cloud profile never opened on this computer has no folder yet: nothing to share, nothing to log.
+    if (!base || !existsSync(base)) return;
     try {
       await shareChromiumComponents(base, componentsDir);
     } catch (error) {
@@ -5093,7 +5139,7 @@ export async function readWindowsProcessSnapshotWmi(): Promise<HostProcessSnapsh
     const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const child = Bun.spawn(
       [powershell, "-NoProfile", "-NonInteractive", "-Command", script],
-      { stdout: "pipe", stderr: "ignore" },
+      { stdout: "pipe", stderr: "ignore", windowsHide: true },
     );
     const result = await readSnapshotChildBounded(
       child as unknown as { stdout: ReadableStream<Uint8Array>; exited: Promise<number>; kill(): unknown },
@@ -5220,7 +5266,7 @@ async function readWindowsProcessImageNames(): Promise<Set<string> | null> {
   try {
     const child = Bun.spawn(
       [windowsSystemTool("tasklist.exe"), "/FO", "CSV", "/NH"],
-      { stdout: "pipe", stderr: "ignore" },
+      { stdout: "pipe", stderr: "ignore", windowsHide: true },
     );
     const result = await readSnapshotChildBounded(
       child as unknown as { stdout: ReadableStream<Uint8Array>; exited: Promise<number>; kill(): unknown },
@@ -5515,7 +5561,7 @@ async function killByPid(pid: number): Promise<void> {
   if (!Number.isFinite(pid) || pid <= 0) return;
   if (IS_WINDOWS) {
     try {
-      const proc = Bun.spawn(["taskkill", "/F", "/T", "/PID", String(pid)], { stdout: "ignore", stderr: "ignore" });
+      const proc = Bun.spawn(["taskkill", "/F", "/T", "/PID", String(pid)], { stdout: "ignore", stderr: "ignore", windowsHide: true });
       // Await completion: if stop() resolves before the browser is actually
       // gone, a fast re-start() on the same user-data dir hits SingletonLock.
       await proc.exited;
@@ -5684,13 +5730,13 @@ function sessionLaunchSpawn(
   // /browser/start calls serialized and timed out at 120s. proc.pid is read later at stop() time.
   const proc: SpawnedProcess = {
     pid: 0,
-    kill: () => { if (proc.pid > 0) { try { Bun.spawnSync(["taskkill", "/F", "/T", "/PID", String(proc.pid)]); } catch {} } },
+    kill: () => { if (proc.pid > 0) { try { Bun.spawnSync(["taskkill", "/F", "/T", "/PID", String(proc.pid)], { windowsHide: true }); } catch {} } },
     spawnFailed,
   };
   try {
     const child = Bun.spawn(
       ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", SESSION_HELPER, "-CommandLine", cmdline, "-Port", port],
-      { stdout: "pipe", stderr: "pipe" },
+      { stdout: "pipe", stderr: "pipe", windowsHide: true },
     );
     // Read the recovered browser PID off the helper's stdout without blocking
     // the loop, but do not retain a hung PowerShell/stdout promise forever.
